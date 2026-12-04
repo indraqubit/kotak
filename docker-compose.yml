@@ -1,0 +1,59 @@
+# Mode dipilih lewat COMPOSE_PROFILES di .env (diisi oleh setup.sh):
+#   (kosong) = lokal saja    -> cuma Claude Code/Cursor/Codex di Mac ini
+#   quick    = tunnel cepat  -> URL trycloudflare.com acak, ganti tiap restart
+#   named    = tunnel tetap  -> URL tetap di domain Cloudflare kamu
+#   vps      = Caddy + HTTPS -> kalau nanti pindah ke VPS
+
+services:
+  kotak:
+    build: .
+    restart: unless-stopped
+    shm_size: "2gb"
+    environment:
+      - MCP_SECRET=${MCP_SECRET}
+    volumes:
+      - kotak-home:/home/agent   # profil Chromium (login), file, history: semua persisten
+    ports:
+      - "127.0.0.1:8080:8080"    # MCP, cuma bisa diakses dari Mac ini
+      - "127.0.0.1:6080:6080"    # layar live (noVNC), cuma dari Mac ini
+
+  # Tunnel cepat: tanpa akun/domain. Hanya membuka MCP, BUKAN layar.
+  cloudflared-quick:
+    image: cloudflare/cloudflared:latest
+    profiles: ["quick"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate --url http://kotak:8080
+    depends_on: [kotak]
+
+  # Tunnel tetap: butuh akun Cloudflare + domain di Cloudflare.
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["named"]
+    restart: unless-stopped
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${TUNNEL_TOKEN}
+    depends_on: [kotak]
+
+  # Untuk VPS.
+  caddy:
+    image: caddy:2
+    profiles: ["vps"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - BOX_DOMAIN=${BOX_DOMAIN}
+      - VNC_USER=${VNC_USER}
+      - VNC_HASH=${VNC_HASH}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [kotak]
+
+volumes:
+  kotak-home:
+  caddy-data:
+  caddy-config:

@@ -1,0 +1,15 @@
+{$BOX_DOMAIN} {
+	# Endpoint MCP. Dilindungi oleh secret di URL (dicek di server).
+	handle /mcp/* {
+		reverse_proxy kotak:8080
+	}
+
+	# Layar live (noVNC). Dilindungi username + password.
+	handle {
+		redir / /vnc.html?autoconnect=1&resize=scale 302
+		basic_auth {
+			{$VNC_USER} {$VNC_HASH}
+		}
+		reverse_proxy kotak:6080
+	}
+}
