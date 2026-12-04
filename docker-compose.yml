@@ -9,17 +9,24 @@ services:
     build: .
     restart: unless-stopped
     shm_size: "2gb"
+    mem_limit: ${KOTAK_MEM_LIMIT:-4g}
+    cpus: ${KOTAK_CPUS:-2}
+    # Hanya dipakai entrypoint (sebagai root) untuk mengunci port DevTools Chromium ke server MCP,
+    # lalu dibuang sebelum proses lain jalan.
+    cap_add: [NET_ADMIN]
     environment:
-      - MCP_SECRET=${MCP_SECRET}
+      - KOTAK_AGENT_SUDO=${KOTAK_AGENT_SUDO:-0}   # 1 = bash boleh sudo (lihat README: Keamanan)
     volumes:
-      - kotak-home:/home/agent   # profil Chromium (login), file, history: semua persisten
+      - ./.secrets:/etc/kotak/secrets:ro  # secret MCP + password VNC (dibuat setup.sh), bukan env
+      - kotak-home:/home/agent         # file & history bash: persisten
+      - kotak-browser:/home/browser    # profil Chromium (login): persisten, tidak bisa dibaca bash
     ports:
       - "127.0.0.1:8080:8080"    # MCP, cuma bisa diakses dari Mac ini
       - "127.0.0.1:6080:6080"    # layar live (noVNC), cuma dari Mac ini
 
   # Tunnel cepat: tanpa akun/domain. Hanya membuka MCP, BUKAN layar.
   cloudflared-quick:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     profiles: ["quick"]
     restart: unless-stopped
     command: tunnel --no-autoupdate --url http://kotak:8080
@@ -27,7 +34,7 @@ services:
 
   # Tunnel tetap: butuh akun Cloudflare + domain di Cloudflare.
   cloudflared:
-    image: cloudflare/cloudflared:latest
+    image: cloudflare/cloudflared:2026.12.0
     profiles: ["named"]
     restart: unless-stopped
     command: tunnel --no-autoupdate run
@@ -37,7 +44,7 @@ services:
 
   # Untuk VPS.
   caddy:
-    image: caddy:2
+    image: caddy:2.11.9
     profiles: ["vps"]
     restart: unless-stopped
     ports:
@@ -55,5 +62,6 @@ services:
 
 volumes:
   kotak-home:
+  kotak-browser:
   caddy-data:
   caddy-config:

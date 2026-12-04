@@ -1,149 +1,102 @@
 // kotak: MCP server pribadi yang memberi AI (ChatGPT, Claude, dll.) komputer sendiri.
 // Tools: bash, layar (screenshot/klik/ketik), file, dan kontrol Chrome via CDP.
+//
+// Pemisahan user di dalam container:
+//   kotak   -> server ini (satu-satunya yang boleh ke port DevTools Chromium)
+//   agent   -> bash & file (tanpa sudo), desktop
+//   browser -> Chromium + profil login (folder 700, tidak bisa dibaca agent)
 
 import express from "express";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import fs from "node:fs/promises";
-import path from "node:path";
+import { readFileSync } from "node:fs";
 import crypto from "node:crypto";
-import { chromium } from "playwright-core";
+import { truncate, untrusted, UNTRUSTED_NOTICE } from "./text.js";
+import { runBash, readFile, writeFile, listDir } from "./agent.js";
+import { getPage, newTab, switchTab, listTabs, locatorFor, readPage } from "./browser.js";
 
 const execFileP = promisify(execFile);
 
-const SECRET = process.env.MCP_SECRET || "";
+// Secret ditulis entrypoint ke file yang hanya bisa dibaca user 'kotak' (bukan lewat environment).
+const SECRET_FILE = "/run/kotak/secret";
+const SECRET = readFileSync(SECRET_FILE, "utf8").trim();
+
 if (SECRET.length < 24) {
-  console.error("MCP_SECRET wajib diisi (minimal 24 karakter). Jalankan setup.sh.");
+  console.error("Secret MCP kurang dari 24 karakter. Jalankan setup.sh.");
   process.exit(1);
 }
-
-const HOME = "/home/agent";
 const PORT = Number(process.env.PORT || 8080);
-const MAX_OUT = 30000;
-const env = { ...process.env, DISPLAY: ":1", HOME };
+const BASH_TIMEOUT_SEC = 120;
+const PAGE_TIMEOUT_MS = 15000;
+const NAV_TIMEOUT_MS = 45000;
+const xenv = { ...process.env, DISPLAY: ":1", XAUTHORITY: "/run/kotak-x/Xauthority" };
+// Hanya web. file:// diblokir (juga lewat kebijakan Chromium) supaya profil tidak bisa dibuka.
+const NAV_PROTOCOLS = new Set(["http:", "https:"]);
+const NAV_ALLOWED_EXTRA = new Set(["about:blank"]);
 
 // ---------- helpers ----------
 const ok = (s) => ({ content: [{ type: "text", text: s }] });
-const fail = (e) => ({ isError: true, content: [{ type: "text", text: `Error: ${e?.message || e}` }] });
-const truncate = (s, n = MAX_OUT) =>
-  s.length > n ? s.slice(0, n) + `\n…[dipotong, ${s.length - n} karakter lagi]` : s;
-const resolvePath = (p) => path.resolve(HOME, p);
+// Pesan error bisa berisi teks dari halaman/file (mis. error Playwright), jadi ikut ditandai & dipotong.
+const ERROR_MAX = 2000;
+const fail = (e) => ({
+  isError: true,
+  content: [{ type: "text", text: `Error:\n${untrusted("error", truncate(String(e?.message || e), ERROR_MAX))}` }],
+});
 const safe = (fn) => async (args) => {
   try { return await fn(args); } catch (e) { return fail(e); }
 };
 
-const xdo = (...args) => execFileP("xdotool", args.map(String), { env });
+// Petunjuk untuk client MCP: tool 'destructive' sebaiknya minta persetujuan pengguna.
+const READ_ONLY = { readOnlyHint: true };
+const READ_ONLY_WEB = { readOnlyHint: true, openWorldHint: true };
+const ACTION = { readOnlyHint: false, destructiveHint: false };
+const DESTRUCTIVE = { readOnlyHint: false, destructiveHint: true };
+const DESTRUCTIVE_WEB = { readOnlyHint: false, destructiveHint: true, openWorldHint: true };
+
+function checkUrl(url) {
+  const u = URL.canParse(url) ? new URL(url) : null;
+  if (!u || !(NAV_PROTOCOLS.has(u.protocol) || NAV_ALLOWED_EXTRA.has(u.href))) {
+    throw new Error("URL harus diawali http:// atau https://");
+  }
+  return u.href;
+}
+
+const xdo = (...args) => execFileP("xdotool", args.map(String), { env: xenv });
 
 async function screenshotB64() {
   const { stdout } = await execFileP("import", ["-window", "root", "png:-"], {
-    env, encoding: "buffer", maxBuffer: 50 * 1024 * 1024,
+    env: xenv, encoding: "buffer", maxBuffer: 50 * 1024 * 1024,
   });
   return stdout.toString("base64");
-}
-
-function runBash(command, timeoutSec) {
-  return new Promise((resolve) => {
-    const child = spawn("bash", ["-lc", command], { cwd: HOME, env, detached: true });
-    let out = "";
-    const onData = (d) => { if (out.length < MAX_OUT * 2) out += d.toString(); };
-    child.stdout.on("data", onData);
-    child.stderr.on("data", onData);
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { process.kill(-child.pid, "SIGKILL"); } catch {}
-    }, timeoutSec * 1000);
-    // 'exit' (bukan 'close') supaya proses background (nohup ... &) tidak bikin tool nyangkut.
-    child.on("exit", (code) => {
-      clearTimeout(timer);
-      setTimeout(() => resolve({ code, out, timedOut }), 150);
-    });
-    child.on("error", (e) => { clearTimeout(timer); resolve({ code: -1, out: String(e), timedOut }); });
-  });
-}
-
-// ---------- Chrome via CDP ----------
-let browser = null;
-let activePage = null;
-async function getPage() {
-  if (!browser || !browser.isConnected()) {
-    browser = await chromium.connectOverCDP("http://127.0.0.1:9222");
-    activePage = null;
-  }
-  if (activePage && !activePage.isClosed()) return activePage;
-  const ctx = browser.contexts()[0] ?? (await browser.newContext());
-  const pages = ctx.pages();
-  activePage = pages.length ? pages[pages.length - 1] : await ctx.newPage();
-  await activePage.bringToFront().catch(() => {});
-  return activePage;
-}
-
-function locatorFor(page, { ref, selector, text }) {
-  if (ref) return page.locator(`[data-kotak="${String(ref).replace(/"/g, "")}"]`).first();
-  if (selector) return page.locator(selector).first();
-  if (text) return page.getByText(text, { exact: false }).first();
-  throw new Error("Isi salah satu: ref, selector, atau text.");
-}
-
-async function readPage(page, maxChars) {
-  const elements = await page.evaluate(() => {
-    document.querySelectorAll("[data-kotak]").forEach((el) => el.removeAttribute("data-kotak"));
-    const out = [];
-    let i = 0;
-    const q = 'a[href],button,input,select,textarea,[role=button],[role=link],[contenteditable=true]';
-    for (const el of document.querySelectorAll(q)) {
-      if (i >= 200) break;
-      const r = el.getBoundingClientRect();
-      if (r.width === 0 || r.height === 0) continue;
-      const id = String(++i);
-      el.setAttribute("data-kotak", id);
-      const val = el.type === "password" ? "" : el.value;
-      const label = (el.innerText || val || el.getAttribute("aria-label") ||
-        el.getAttribute("placeholder") || el.getAttribute("name") || el.getAttribute("title") || "")
-        .trim().replace(/\s+/g, " ").slice(0, 80);
-      const type = el.getAttribute("type") ? ` type=${el.getAttribute("type")}` : "";
-      out.push(`[${id}] <${el.tagName.toLowerCase()}${type}> ${label}`);
-    }
-    return out;
-  });
-  const body = await page.evaluate(() => document.body?.innerText || "");
-  return [
-    `Judul: ${await page.title()}`,
-    `URL: ${page.url()}`,
-    "",
-    "== Teks halaman ==",
-    truncate(body.replace(/\n{3,}/g, "\n\n"), maxChars),
-    "",
-    "== Elemen interaktif (pakai nomor sebagai ref) ==",
-    elements.join("\n") || "(tidak ada)",
-  ].join("\n");
 }
 
 // ---------- MCP server ----------
 function makeServer() {
   const server = new McpServer(
-    { name: "kotak", version: "1.0.0" },
+    { name: "kotak", version: "1.1.0" },
     {
       instructions:
         "kotak adalah komputer Linux (Debian) milik pengguna: desktop 1280x800, Chromium yang tetap login, " +
         "terminal, dan folder ~/files yang persisten. Untuk web, utamakan browser_* (hemat dan presisi); " +
         "pakai screenshot + mouse/keyboard hanya untuk aplikasi desktop atau halaman yang sulit. " +
-        "Simpan hasil kerja di ~/files.",
+        "Simpan hasil kerja di ~/files. " + UNTRUSTED_NOTICE,
     }
   );
 
   server.tool(
     "bash",
-    "Jalankan perintah bash di komputer (cwd: /home/agent, user 'agent' punya sudo). " +
-      "Untuk proses lama/background: nohup cmd > log.txt 2>&1 &",
+    "Jalankan perintah bash di komputer (cwd: /home/agent, user 'agent', tanpa sudo, tanpa akses layar). " +
+      "Paket: pakai python3 -m venv / npm. Untuk proses lama/background: nohup cmd > log.txt 2>&1 &",
     { command: z.string(), timeout_sec: z.number().int().min(1).max(600).optional() },
+    DESTRUCTIVE_WEB,
     safe(async ({ command, timeout_sec }) => {
-      const { code, out, timedOut } = await runBash(command, timeout_sec ?? 120);
-      const head = timedOut ? `[timeout setelah ${timeout_sec ?? 120} detik]` : `[exit ${code}]`;
-      return ok(`${head}\n${truncate(out) || "(tanpa output)"}`);
+      const sec = timeout_sec ?? BASH_TIMEOUT_SEC;
+      const { code, out, dropped, timedOut } = await runBash(command, sec);
+      const head = timedOut ? `[timeout setelah ${sec} detik]` : `[exit ${code}]`;
+      return ok(`${head}\n${untrusted("bash", truncate(out, undefined, dropped) || "(tanpa output)")}`);
     })
   );
 
@@ -151,6 +104,7 @@ function makeServer() {
     "screenshot",
     "Ambil screenshot seluruh layar (1280x800). Koordinat di gambar = koordinat untuk mouse_click.",
     {},
+    READ_ONLY,
     safe(async () => ({ content: [{ type: "image", data: await screenshotB64(), mimeType: "image/png" }] }))
   );
 
@@ -162,6 +116,7 @@ function makeServer() {
       button: z.enum(["left", "right", "middle"]).optional(),
       double: z.boolean().optional(),
     },
+    DESTRUCTIVE,
     safe(async ({ x, y, button, double }) => {
       const b = { left: 1, middle: 2, right: 3 }[button ?? "left"];
       await xdo("mousemove", x, y);
@@ -179,6 +134,7 @@ function makeServer() {
       amount: z.number().int().min(1).max(30).optional(),
       x: z.number().int().optional(), y: z.number().int().optional(),
     },
+    ACTION,
     safe(async ({ direction, amount, x, y }) => {
       if (x !== undefined && y !== undefined) await xdo("mousemove", x, y);
       const b = { up: 4, down: 5, left: 6, right: 7 }[direction];
@@ -191,6 +147,7 @@ function makeServer() {
     "type_text",
     "Ketik teks di elemen yang sedang fokus.",
     { text: z.string() },
+    DESTRUCTIVE,
     safe(async ({ text }) => {
       await xdo("type", "--delay", 15, "--", text);
       return ok(`Diketik ${text.length} karakter.`);
@@ -201,6 +158,7 @@ function makeServer() {
     "key",
     "Tekan tombol/kombinasi, format xdotool. Contoh: Return, Escape, ctrl+l, ctrl+shift+t, alt+Tab.",
     { keys: z.string() },
+    DESTRUCTIVE,
     safe(async ({ keys }) => {
       await xdo("key", "--", ...keys.split(/\s+/).filter(Boolean));
       return ok(`Tekan: ${keys}`);
@@ -209,19 +167,22 @@ function makeServer() {
 
   server.tool(
     "read_file",
-    "Baca file teks (path relatif ke /home/agent atau absolut).",
+    "Baca file teks (path relatif ke /home/agent atau absolut; dibaca sebagai user 'agent').",
     { path: z.string() },
-    safe(async ({ path: p }) => ok(truncate(await fs.readFile(resolvePath(p), "utf8"))))
+    READ_ONLY,
+    safe(async ({ path: p }) => {
+      const { out, dropped } = await readFile(p);
+      return ok(untrusted("file", truncate(out, undefined, dropped)));
+    })
   );
 
   server.tool(
     "write_file",
     "Tulis file teks (folder dibuat otomatis). Timpa kalau sudah ada.",
     { path: z.string(), content: z.string() },
+    DESTRUCTIVE,
     safe(async ({ path: p, content }) => {
-      const full = resolvePath(p);
-      await fs.mkdir(path.dirname(full), { recursive: true });
-      await fs.writeFile(full, content, "utf8");
+      const full = await writeFile(p, content);
       return ok(`Tersimpan: ${full} (${Buffer.byteLength(content)} byte)`);
     })
   );
@@ -230,30 +191,23 @@ function makeServer() {
     "list_dir",
     "Lihat isi folder.",
     { path: z.string().optional() },
+    READ_ONLY,
     safe(async ({ path: p }) => {
-      const full = resolvePath(p ?? "files");
-      const items = await fs.readdir(full, { withFileTypes: true });
-      const lines = await Promise.all(items.map(async (d) => {
-        if (d.isDirectory()) return `${d.name}/`;
-        const st = await fs.stat(path.join(full, d.name)).catch(() => null);
-        return `${d.name}  (${st ? st.size : "?"} byte)`;
-      }));
-      return ok(`${full}\n${lines.join("\n") || "(kosong)"}`);
+      const { full, lines } = await listDir(p ?? "files");
+      return ok(`${full}\n${untrusted("file", lines.join("\n") || "(kosong)")}`);
     })
   );
 
   server.tool(
     "browser_navigate",
-    "Buka URL di Chromium (tab aktif). Login-nya tetap tersimpan antar sesi.",
+    "Buka URL http/https di Chromium (tab aktif). Login-nya tetap tersimpan antar sesi.",
     { url: z.string(), new_tab: z.boolean().optional() },
+    { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     safe(async ({ url, new_tab }) => {
-      let page = await getPage();
-      if (new_tab) {
-        page = await page.context().newPage();
-        activePage = page;
-      }
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45000 });
-      return ok(`Terbuka: ${await page.title()}\n${page.url()}`);
+      const target = checkUrl(url);
+      const page = new_tab ? await newTab() : await getPage();
+      await page.goto(target, { waitUntil: "domcontentloaded", timeout: NAV_TIMEOUT_MS });
+      return ok(`Terbuka:\n${untrusted("web", `${await page.title()}\n${page.url()}`)}`);
     })
   );
 
@@ -261,18 +215,20 @@ function makeServer() {
     "browser_read",
     "Baca halaman aktif sebagai teks + daftar elemen interaktif bernomor (ref) untuk browser_click/browser_fill.",
     { max_chars: z.number().int().min(1000).max(60000).optional() },
-    safe(async ({ max_chars }) => ok(await readPage(await getPage(), max_chars ?? 15000)))
+    READ_ONLY_WEB,
+    safe(async ({ max_chars }) => ok(untrusted("web", await readPage(await getPage(), max_chars ?? 15000))))
   );
 
   server.tool(
     "browser_click",
     "Klik elemen di halaman. Pakai ref dari browser_read (paling andal), atau CSS selector, atau teks.",
     { ref: z.string().optional(), selector: z.string().optional(), text: z.string().optional() },
+    DESTRUCTIVE_WEB,
     safe(async (a) => {
       const page = await getPage();
-      await locatorFor(page, a).click({ timeout: 15000 });
-      await page.waitForLoadState("domcontentloaded", { timeout: 15000 }).catch(() => {});
-      return ok(`Diklik. Sekarang di: ${await page.title()} (${page.url()})`);
+      await locatorFor(page, a).click({ timeout: PAGE_TIMEOUT_MS });
+      await page.waitForLoadState("domcontentloaded", { timeout: PAGE_TIMEOUT_MS }).catch(() => {});
+      return ok(`Diklik. Sekarang di:\n${untrusted("web", `${await page.title()} (${page.url()})`)}`);
     })
   );
 
@@ -284,10 +240,11 @@ function makeServer() {
       ref: z.string().optional(), selector: z.string().optional(), text: z.string().optional(),
       submit: z.boolean().optional(),
     },
+    DESTRUCTIVE_WEB,
     safe(async ({ value, submit, ...a }) => {
       const page = await getPage();
       const loc = locatorFor(page, a);
-      await loc.fill(value, { timeout: 15000 });
+      await loc.fill(value, { timeout: PAGE_TIMEOUT_MS });
       if (submit) await loc.press("Enter");
       return ok(`Terisi${submit ? " + Enter" : ""}.`);
     })
@@ -297,18 +254,12 @@ function makeServer() {
     "browser_tabs",
     "Lihat semua tab, atau pindah ke tab tertentu (index).",
     { switch_to: z.number().int().min(0).optional() },
+    ACTION,
     safe(async ({ switch_to }) => {
-      const page = await getPage();
-      const pages = page.context().pages();
-      if (switch_to !== undefined) {
-        const target = pages[switch_to];
-        if (!target) throw new Error(`Tab ${switch_to} tidak ada.`);
-        await target.bringToFront();
-        activePage = target;
-        return ok(`Pindah ke tab ${switch_to}: ${await target.title()} (${target.url()})`);
-      }
-      const list = await Promise.all(pages.map(async (p, i) => `[${i}] ${await p.title()} — ${p.url()}`));
-      return ok(list.join("\n"));
+      const text = switch_to === undefined
+        ? (await listTabs()).join("\n")
+        : await switchTab(switch_to).then(async (t) => `Pindah ke tab ${switch_to}: ${await t.title()} (${t.url()})`);
+      return ok(untrusted("web", text));
     })
   );
 
@@ -316,10 +267,11 @@ function makeServer() {
     "browser_eval",
     "Jalankan JavaScript di halaman aktif dan kembalikan hasilnya (JSON).",
     { js: z.string() },
+    DESTRUCTIVE_WEB,
     safe(async ({ js }) => {
       const page = await getPage();
       const result = await page.evaluate(js);
-      return ok(truncate(JSON.stringify(result, null, 2) ?? "undefined"));
+      return ok(untrusted("web", truncate(JSON.stringify(result, null, 2) ?? "undefined")));
     })
   );
 

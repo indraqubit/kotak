@@ -3,7 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -f .env ] || { echo "Belum ada .env. Jalankan ./setup.sh dulu."; exit 1; }
+[ -f .secrets/mcp_secret ] || { echo "Belum ada .secrets/. Jalankan ./setup.sh dulu."; exit 1; }
 set -a; . ./.env; set +a
+MCP_SECRET=$(cat .secrets/mcp_secret)
+VNC_PASSWORD=$(cat .secrets/vnc_password)
 
 PROFILE=${COMPOSE_PROFILES:-}
 URL=""
@@ -37,6 +40,7 @@ if [ "$PROFILE" = "vps" ]; then
 else
   echo " Layar live: http://localhost:6080/vnc.html?autoconnect=1&resize=scale"
 fi
+echo " Password layar live (VNC): $VNC_PASSWORD"
 echo "=============================================="
 if [ "$PROFILE" = "quick" ]; then
   echo "Catatan: URL tunnel cepat berubah tiap container/Mac restart. Update di konektor ChatGPT/Claude."
