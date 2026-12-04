@@ -46,6 +46,7 @@ COPY server/*.js /opt/kotak/server/
 COPY supervisord.conf /etc/supervisor/conf.d/kotak.conf
 # Kebijakan Chromium: blokir file:// (profil & file lokal tidak bisa dibuka lewat browser).
 COPY chromium-policy.json /etc/chromium/policies/managed/kotak.json
+COPY novnc-index.html /usr/share/novnc/index.html
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/kotak-entrypoint
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
