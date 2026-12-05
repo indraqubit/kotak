@@ -49,21 +49,36 @@ Setelah terpasang, suruh AI: *"pakai kotak, buka situs X, rangkum isinya, simpan
 
 ## Pasang di Mac (M1/M2/M3)
 
-### 1. Install Docker
-Pakai **OrbStack**. Lebih ringan dan hemat baterai dibanding Docker Desktop di Apple Silicon:
-```bash
-brew install --cask orbstack
-```
-(atau download dari orbstack.dev). Buka sekali sampai statusnya *running*. Docker Desktop juga bisa.
+Panduan ini untuk yang belum pernah pakai Terminal. Total sekitar 15 menit, sebagian besar nunggu download.
 
-### 2. Jalankan setup
+**Yang dibutuhkan:** Mac Apple Silicon (M1 ke atas), RAM minimal 8 GB (kotak memakai sampai 4 GB), ruang kosong sekitar 5 GB, dan koneksi internet.
+
+### 1. Buka Terminal
+Tekan `⌘ + Spasi`, ketik **Terminal**, tekan Enter. Jendela teks yang muncul ini tempat kamu menempel perintah di langkah berikutnya: salin satu blok perintah, tempel (`⌘ + V`), tekan Enter, tunggu sampai selesai.
+
+### 2. Install OrbStack (mesin untuk menjalankan kotak)
+1. Buka **orbstack.dev**, klik Download, buka file `.dmg`-nya, lalu seret OrbStack ke folder Applications.
+2. Buka OrbStack dari Applications. Ikuti langkah awalnya sampai muncul tulisan *running* (izinkan kalau macOS minta password).
+
+Sudah punya Homebrew? Bisa juga lewat Terminal: `brew install --cask orbstack`. Docker Desktop juga bisa dipakai sebagai pengganti OrbStack.
+
+### 3. Download kotak
+Tempel di Terminal:
 ```bash
-cd ~/Downloads/kotak      # sesuaikan lokasi folder
+cd ~/Downloads && git clone https://github.com/indraqubit/kotak.git
+```
+Kalau muncul jendela minta install *Command Line Developer Tools*, klik **Install**, tunggu selesai, lalu tempel perintah di atas sekali lagi.
+
+Cara lain tanpa Terminal: di halaman GitHub ini klik **Code → Download ZIP**, lalu buka file ZIP-nya di Downloads dan ganti nama folder `kotak-main` jadi `kotak`.
+
+### 4. Jalankan setup
+```bash
+cd ~/Downloads/kotak
 chmod +x setup.sh url.sh
 ./setup.sh
 ```
 
-Script-nya nanya mau dipakai dari mana:
+Script-nya nanya mau dipakai dari mana. Ketik angkanya lalu Enter (langsung Enter = pilihan 2):
 
 | Pilihan | Untuk | Catatan |
 |---|---|---|
@@ -72,13 +87,31 @@ Script-nya nanya mau dipakai dari mana:
 | **3. URL tetap** | + ChatGPT & Claude app | Gratis, butuh akun Cloudflare + domain di Cloudflare |
 | **4. VPS** | Box nyala 24 jam | Lihat bagian VPS |
 
-Build pertama makan sekitar 3–8 menit. Setelah selesai, URL-nya langsung ditampilkan. Mau lihat lagi kapan aja:
+Build pertama makan sekitar 3–8 menit. Selama itu teks akan terus bergulir, itu normal. Setelah selesai, Terminal menampilkan **URL MCP** (untuk disambungkan ke AI) dan **password layar live**. Mau lihat lagi kapan aja:
 ```bash
-./url.sh
+cd ~/Downloads/kotak && ./url.sh
 ```
 
-### 3. Lihat layarnya
-Buka **http://localhost:6080/vnc.html?autoconnect=1&resize=scale** dan masukkan password layar live (ditampilkan `./url.sh`, tersimpan di `.secrets/vnc_password`). Layar ini cuma bisa dibuka dari Mac kamu sendiri; tunnel cuma membuka endpoint MCP, bukan layarnya.
+URL MCP berisi kunci rahasia. Perlakukan seperti password: jangan dibagikan atau di-screenshot ke orang lain.
+
+### 5. Lihat layarnya
+Buka **http://localhost:6080** di browser Mac, lalu masukkan password layar live (ditampilkan `./url.sh`, tersimpan di `.secrets/vnc_password`). Layar ini cuma bisa dibuka dari Mac kamu sendiri; tunnel cuma membuka endpoint MCP, bukan layarnya.
+
+Chromium baru muncul di layar ini setelah AI pertama kali memakai browser.
+
+### 6. Sambungkan ke AI
+Lanjut ke bagian [Sambungkan ke aplikasi AI](#sambungkan-ke-aplikasi-ai) di bawah, pakai URL MCP dari langkah 4.
+
+### Mematikan dan menyalakan lagi
+- **Matikan:** `cd ~/Downloads/kotak && docker compose down`. Login dan file tetap tersimpan.
+- **Nyalakan lagi:** buka OrbStack, lalu `cd ~/Downloads/kotak && docker compose up -d`. Kotak juga ikut nyala otomatis setiap OrbStack dibuka, kecuali sudah dimatikan dengan `down`.
+- Di mode URL cepat, URL-nya berganti setiap kali nyala. Jalankan `./url.sh` lalu update URL di konektor ChatGPT/Claude.
+
+### Menghapus kotak sepenuhnya
+```bash
+cd ~/Downloads/kotak && docker compose down -v
+```
+`-v` ikut menghapus semua login dan file di `~/files`. Setelah itu folder `~/Downloads/kotak` boleh dibuang ke Trash.
 
 ---
 
